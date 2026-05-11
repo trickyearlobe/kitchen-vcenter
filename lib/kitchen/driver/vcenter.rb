@@ -72,6 +72,9 @@ module Kitchen
       default_config :vm_win_network, "Ethernet0"
       default_config :transform_ip, nil
 
+      default_config :graceful_shutdown, false
+      default_config :graceful_shutdown_timeout, 300
+
       default_config :benchmark, false
       default_config :benchmark_file, "kitchen-vcenter.csv"
 
@@ -253,8 +256,7 @@ module Kitchen
 
           # shut the machine down if it is running
           if vm.power_state == "POWERED_ON"
-            power = VSphereAutomation::VCenter::VmPowerApi.new(api_client)
-            power.stop(vm.vm)
+            shutdown_vm(vm.vm)
           end
 
           # delete the vm
@@ -263,6 +265,72 @@ module Kitchen
       end
 
       private
+
+      # Shuts down a VM, using graceful guest OS shutdown if configured, otherwise hard power-off.
+      #
+      # @param vm_id [String] vCenter VM identifier
+      def shutdown_vm(vm_id)
+        if config[:graceful_shutdown]
+          graceful_shutdown_vm(vm_id)
+        else
+          hard_stop_vm(vm_id)
+        end
+      end
+
+      # Issues a hard power-off for the VM.
+      #
+      # @param vm_id [String] vCenter VM identifier
+      def hard_stop_vm(vm_id)
+        info("Powering off VM #{vm_id}")
+        power = VSphereAutomation::VCenter::VmPowerApi.new(api_client)
+        power.stop(vm_id)
+      end
+
+      # Attempts a graceful guest OS shutdown, falling back to hard power-off on failure or timeout.
+      #
+      # @param vm_id [String] vCenter VM identifier
+      def graceful_shutdown_vm(vm_id)
+        timeout = config[:graceful_shutdown_timeout].to_i
+        interval = config[:vm_wait_interval].to_f
+
+        info("Requesting graceful guest OS shutdown for VM #{vm_id} (timeout: #{timeout}s)")
+        begin
+          guest_power = VSphereAutomation::VCenter::VmGuestPowerApi.new(api_client)
+          guest_power.shutdown(vm_id)
+        rescue => e
+          warn("Graceful shutdown request failed: #{e.message}. Falling back to hard power-off.")
+          hard_stop_vm(vm_id)
+          return
+        end
+
+        if wait_for_power_off(vm_id, timeout, interval)
+          info("VM #{vm_id} has shut down gracefully")
+        else
+          warn("Graceful shutdown timed out after #{timeout}s. Falling back to hard power-off.")
+          hard_stop_vm(vm_id)
+        end
+      end
+
+      # Polls VM power state until POWERED_OFF or timeout.
+      #
+      # @param vm_id [String] vCenter VM identifier
+      # @param timeout [Integer] maximum seconds to wait
+      # @param interval [Float] seconds between polls
+      # @return [Boolean] true if powered off, false if timed out
+      def wait_for_power_off(vm_id, timeout, interval)
+        power_api = VSphereAutomation::VCenter::VmPowerApi.new(api_client)
+        start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+        loop do
+          state = power_api.get(vm_id)&.value&.state
+          return true if state == "POWERED_OFF"
+
+          elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+          return false if elapsed >= timeout
+
+          sleep interval
+        end
+      end
 
       # Helper method for storing and validating configuration parameters
       #
